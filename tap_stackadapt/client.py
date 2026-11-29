@@ -27,6 +27,10 @@ DEFAULT_LOOKBACK_DAYS = 30
 class StackadaptRequestError(RuntimeError):
     """A StackAdapt request that failed for good. The message never carries the API key."""
 
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 def parse_day(value: t.Any) -> date | None:
     """A config or bookmark value as a day: YYYY-MM-DD or an ISO date-time (its UTC date)."""
@@ -86,11 +90,14 @@ class StackadaptStream(RESTStream):
 
     # ------------------------------------------------------------------ requests
 
-    def api_get(self, path: str, params: dict[str, t.Any]) -> dict[str, t.Any]:
+    def api_get(self, path: str, params: dict[str, t.Any], *, refused_ok: bool = False) -> dict[str, t.Any]:
         """GET url_base + path; retried on 429 / 5xx / connection errors, then raised.
 
         A request that fails for good logs one REQUEST FAILED line (no key, no message) and
         raises StackadaptRequestError: a run never silently skips a campaign or a tracker.
+        refused_ok: a 400/404 (StackAdapt: "does not have access to the item") raises without the
+        REQUEST FAILED line; the caller skips that item and says so (an ended campaign a line item
+        still names but the key can no longer read).
         """
         url = f"{self.url_base}{path}"
         headers = {**self.http_headers, "X-Authorization": str(self.config.get("api_key") or "")}
@@ -122,11 +129,13 @@ class StackadaptStream(RESTStream):
             if attempt < MAX_TRIES:
                 self.logger.warning("stackadapt %s: %s (try %s of %s), waiting %ss", path, status or error, attempt, MAX_TRIES, wait)
                 time.sleep(wait)
+        if refused_ok and status in (400, 404):
+            raise StackadaptRequestError(f"StackAdapt refused {path} ({status})", status)
         detail = request_failure(stream=self.name, path=path, status=status, params=params, error=error)
         # One line, no traceback: the runner reads the last REQUEST FAILED line.
         self.logger.error("REQUEST FAILED %s", json.dumps(detail, sort_keys=True, default=str))
         kind = "refused the API key" if status in (401, 403) else f"answered {status or error}"
-        raise StackadaptRequestError(f"StackAdapt {kind} for {path} ({self.name})")
+        raise StackadaptRequestError(f"StackAdapt {kind} for {path} ({self.name})", status)
 
     def pages(self, path: str, items_total_key: str, params: dict[str, t.Any] | None = None, page_size: int = 100) -> t.Iterator[dict]:
         """Every item of a paged list (/advertisers, /campaigns, /line_items)."""
@@ -167,6 +176,42 @@ class StackadaptStream(RESTStream):
             ]
             self._tap._stackadapt_campaigns = cache  # noqa: SLF001 - the tap's per-run cache
             self.logger.info("stackadapt: %s campaigns to sync", len(cache))
+        return cache
+
+    def extra_campaigns(self) -> list[tuple[int, int]]:
+        """Config extra_campaigns ("campaign_id:advertiser_id,..."): ended campaigns no StackAdapt
+        listing names any more (their line item is gone) whose reports /delivery still answers."""
+        out = []
+        for part in str(self.config.get("extra_campaigns") or "").split(","):
+            if part.strip():
+                campaign_id, _, advertiser = part.strip().partition(":")
+                out.append((int(campaign_id), int(advertiser)))
+        return out
+
+    def report_campaigns(self) -> list[dict]:
+        """The campaigns whose daily reports a run reads: the live ones, and every other campaign of
+        the chosen advertisers' line items (StackAdapt's /campaigns lists only live campaigns, but
+        /delivery still answers for ended ones), so an ended campaign's last days and history load
+        too. An ended campaign has its id and advertiser_id only (its name comes on each row)."""
+        cache = getattr(self._tap, "_stackadapt_report_campaigns", None)
+        if cache is None:
+            wanted = self.advertiser_filter()
+            cache = list(self.campaigns())
+            seen = {c["id"] for c in cache}
+            for line_item in self.pages("/line_items", "total_line_items"):
+                advertiser = line_item.get("advertiser_id")
+                if wanted is not None and advertiser not in wanted:
+                    continue
+                for campaign_id in line_item.get("all_campaign_ids") or []:
+                    if campaign_id and campaign_id not in seen:
+                        seen.add(campaign_id)
+                        cache.append({"id": campaign_id, "advertiser_id": advertiser, "name": None, "conversion_trackers": []})
+            for campaign_id, advertiser in self.extra_campaigns():
+                if campaign_id not in seen and (wanted is None or advertiser in wanted):
+                    seen.add(campaign_id)
+                    cache.append({"id": campaign_id, "advertiser_id": advertiser, "name": None, "conversion_trackers": []})
+            self._tap._stackadapt_report_campaigns = cache  # noqa: SLF001 - the tap's per-run cache
+            self.logger.info("stackadapt: %s campaigns' reports (%s live)", len(cache), len(self.campaigns()))
         return cache
 
     def window(self, context: Context | None) -> tuple[date, date]:

@@ -103,6 +103,8 @@ def test_delivery_rows_carry_advertiser_and_only_chosen_advertisers() -> None:
     def route(path, params):  # noqa: ANN001, ANN202
         if path == "/campaigns":
             return FakeResponse(200, CAMPAIGNS)
+        if path == "/line_items":
+            return FakeResponse(200, {"total_line_items": 0, "data": []})
         assert params["id"] in (1, 2)
         return FakeResponse(200, {"stats": [{"date": "2026-11-01", "cost": 1.5}, {"date": "2026-11-02", "cost": 2.0}, {"date": "2026-10-31", "cost": 9}]})
 
@@ -161,3 +163,51 @@ def test_server_errors_raise_after_every_try() -> None:
 def test_default_window_without_start_date_is_lookback_from_today() -> None:
     s = stream(tap(lookback_days=3, end_date="2026-11-28"), "campaign_delivery_stats")
     assert s.window(None) == (date(2026, 11, 28) - timedelta(days=3), date(2026, 11, 28))
+
+
+def test_ended_campaigns_of_line_items_get_their_reports_with_the_row_name() -> None:
+    t = tap(start_date="2026-11-01", end_date="2026-11-01", advertiser_ids="10", extra_campaigns="12:10,13:20")
+    line_items = {"total_line_items": 2, "data": [
+        {"id": 50, "advertiser_id": 10, "all_campaign_ids": [1, 9]},
+        {"id": 51, "advertiser_id": 20, "all_campaign_ids": [3, 8]},
+        {"id": 52, "advertiser_id": 10, "all_campaign_ids": [7]},
+    ]}
+
+    def route(path, params):  # noqa: ANN001, ANN202
+        if path == "/campaigns":
+            return FakeResponse(200, CAMPAIGNS)
+        if path == "/line_items":
+            return FakeResponse(200, line_items)
+        if params["id"] == 7:
+            return FakeResponse(400, {"errors": ["Your account does not have access to the item id 7"]})
+        return FakeResponse(200, {"stats": [{"date": "2026-11-01", "campaign": f"row name {params['id']}", "cost": 1}]})
+
+    session = FakeSession(route=route)
+    s = stream(t, "campaign_delivery_stats")
+    s._requests_session = session  # noqa: SLF001
+    rows = {r["campaign_id"]: r for r in s.get_records(None)}
+    # Campaign 7 (ended, refused) is skipped; a live campaign's refusal would fail the run.
+    # extra_campaigns: 12 (advertiser 10) is read; 13 belongs to an advertiser not chosen.
+    assert sorted(rows) == [1, 2, 9, 12]
+    assert rows[9]["advertiser_id"] == 10 and rows[9]["campaign"] == "row name 9"
+    assert rows[1]["campaign"] == "A"
+    # The campaigns stream stays the live list.
+    c = stream(t, "campaigns")
+    c._requests_session = session  # noqa: SLF001
+    assert [r["id"] for r in c.get_records(None)] == [1, 2]
+
+
+def test_a_live_campaign_refused_fails_the_run() -> None:
+    t = tap(start_date="2026-11-01", end_date="2026-11-01")
+
+    def route(path, params):  # noqa: ANN001, ANN202
+        if path == "/campaigns":
+            return FakeResponse(200, CAMPAIGNS)
+        if path == "/line_items":
+            return FakeResponse(200, {"total_line_items": 0, "data": []})
+        return FakeResponse(400, {"errors": ["no"]})
+
+    s = stream(t, "campaign_delivery_stats")
+    s._requests_session = FakeSession(route=route)  # noqa: SLF001
+    with pytest.raises(StackadaptRequestError, match="answered 400"):
+        list(s.get_records(None))
