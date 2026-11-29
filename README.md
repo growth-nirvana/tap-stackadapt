@@ -24,6 +24,22 @@ pipx install git+https://github.com/ORG_NAME/tap-stackadapt.git@main
 
 -->
 
+## Aria branch
+
+The `aria` branch is what the Aria runner installs (tags `v1.2.0-aria.N`); Hotglue installs `main`
+tags, which this branch leaves alone. On top of v1.2.0:
+
+- A request that fails for good (after 6 tries on 429, 5xx and dropped connections) raises after
+  one `REQUEST FAILED {json}` line: tap, stream, path, status, resource id and window. Never the
+  key or the API's message. v1.2.0 logged a warning and skipped the campaign or tracker.
+- Daily reports read from each stream's bookmark less `lookback_days` (the first time:
+  `start_date`) to `end_date` (default today, UTC).
+- `advertiser_ids` (a comma list) keeps only those advertisers; every report row carries its
+  `advertiser_id`.
+- The campaign list is read once per run. `conversion_tracker_stats` asks once per tracker and
+  writes the rows for each advertiser whose campaigns carry the tracker (key: advertiser_id,
+  conversion_tracker_id, date).
+
 ## Configuration
 
 ### Accepted Config Options

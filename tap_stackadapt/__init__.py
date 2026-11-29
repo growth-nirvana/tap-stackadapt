@@ -2,21 +2,7 @@
 
 import time
 
-# Generate run_id as Unix timestamp at tap startup
+# The run's id: a Unix timestamp taken when the tap starts, on every record.
 RUN_ID = int(time.time())
 
-from tap_stackadapt.streams import (
-    CampaignsStream,
-    AdvertisersStream,
-    CampaignDeviceStatsStream,
-    CampaignDeliveryStatsStream,
-    CampaignConversionTrackerDeliveryStatsStream,
-)
-
-__all__ = [
-    "CampaignsStream",
-    "AdvertisersStream", 
-    "CampaignDeviceStatsStream",
-    "CampaignDeliveryStatsStream",
-    "CampaignConversionTrackerDeliveryStatsStream",
-]
+__all__ = ["RUN_ID"]

@@ -2,152 +2,197 @@
 
 from __future__ import annotations
 
-import decimal
+import json
+import time
 import typing as t
-from importlib import resources
+from datetime import date, datetime, timedelta, timezone
 
-from singer_sdk.authenticators import APIKeyAuthenticator
-from singer_sdk.helpers.jsonpath import extract_jsonpath
-from singer_sdk.pagination import BaseAPIPaginator  # noqa: TC002
+import requests
 from singer_sdk.streams import RESTStream
 
 if t.TYPE_CHECKING:
-    import requests
     from singer_sdk.helpers.types import Context
 
+TAP_NAME = "tap-stackadapt"
+API_URL = "https://api.stackadapt.com/service/v2"
+# Tries per request: 429s, 5xx and dropped connections are tried again, with a growing wait.
+MAX_TRIES = 6
+MAX_WAIT_SECONDS = 120
+REQUEST_TIMEOUT_SECONDS = 300
+RETRY_STATUSES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+# Delivery and device stats are capped by StackAdapt's own date range.
+DEFAULT_LOOKBACK_DAYS = 30
 
-# TODO: Delete this is if not using json files for schema definition
-SCHEMAS_DIR = resources.files(__package__) / "schemas"
+
+class StackadaptRequestError(RuntimeError):
+    """A StackAdapt request that failed for good. The message never carries the API key."""
+
+
+def parse_day(value: t.Any) -> date | None:
+    """A config or bookmark value as a day: YYYY-MM-DD or an ISO date-time (its UTC date)."""
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+    except ValueError:
+        return date.fromisoformat(text[:10])
+
+
+def request_failure(
+    *,
+    stream: str,
+    path: str,
+    status: int | None,
+    params: dict[str, t.Any],
+    error: str | None = None,
+) -> dict[str, t.Any]:
+    """The fields of one REQUEST FAILED line: which request failed and how.
+
+    Only fixed shapes: the tap, stream, path, HTTP status, the resource id and the window's dates,
+    and an exception's class name. Never the key, headers or the API's message.
+    """
+    out: dict[str, t.Any] = {"tap": TAP_NAME, "stream": stream, "path": path, "status": status}
+    for key in ("resource_type", "id", "start_date", "end_date", "page"):
+        if params.get(key) not in (None, ""):
+            out[key] = params[key]
+    if error:
+        out["error"] = error
+    return out
 
 
 class StackadaptStream(RESTStream):
-    """Stackadapt stream class."""
+    """Stackadapt stream class: one GET helper (retries, then raises), the sync window and the
+    tap's campaign list."""
 
-    # Update this value if necessary or override `parse_response`.
     records_jsonpath = "$[*]"
-
-    # Update this value if necessary or override `get_new_paginator`.
-    next_page_token_jsonpath = "$.next_page"  # noqa: S105
 
     @property
     def url_base(self) -> str:
-        """Return the API URL root."""
-        return "https://api.stackadapt.com/service/v2"
-
-    @property
-    def authenticator(self) -> APIKeyAuthenticator:
-        """Return a new authenticator object.
-
-        Returns:
-            An authenticator instance.
-        """
-        return APIKeyAuthenticator.create_for_stream(
-            self,
-            key="X-Authorization",
-            value=self.config.get('api_key', ''),
-            location="header",
-        )
+        """The REST v2 root (Hotglue configs carry it as api_url)."""
+        url = str(self.config.get("api_url") or API_URL).rstrip("/")
+        return url if url.endswith("/service/v2") else API_URL
 
     @property
     def http_headers(self) -> dict:
-        """Return the http headers needed.
-
-        Returns:
-            A dictionary of HTTP headers.
-        """
-        headers = {}
+        headers = {"Accept": "application/json"}
         if self.config.get("user_agent"):
-            headers["User-Agent"] = self.config.get("user_agent")
+            headers["User-Agent"] = self.config["user_agent"]
         return headers
 
-    def get_new_paginator(self) -> BaseAPIPaginator | None:
-        """Create a new pagination helper instance.
+    # ------------------------------------------------------------------ requests
 
-        If the source API can make use of the `next_page_token_jsonpath`
-        attribute, or it contains a `X-Next-Page` header in the response
-        then you can remove this method.
+    def api_get(self, path: str, params: dict[str, t.Any]) -> dict[str, t.Any]:
+        """GET url_base + path; retried on 429 / 5xx / connection errors, then raised.
 
-        If you need custom pagination that uses page numbers, "next" links, or
-        other approaches, please read the guide: https://sdk.meltano.com/en/v0.25.0/guides/pagination-classes.html.
-
-        Returns:
-            A pagination helper instance, or ``None`` to indicate pagination
-            is not supported.
+        A request that fails for good logs one REQUEST FAILED line (no key, no message) and
+        raises StackadaptRequestError: a run never silently skips a campaign or a tracker.
         """
-        return super().get_new_paginator()
+        url = f"{self.url_base}{path}"
+        headers = {**self.http_headers, "X-Authorization": str(self.config.get("api_key") or "")}
+        status: int | None = None
+        error: str | None = None
+        for attempt in range(1, MAX_TRIES + 1):
+            wait = min(MAX_WAIT_SECONDS, 2**attempt)
+            try:
+                response = self.requests_session.get(url, headers=headers, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+            except requests.RequestException as exc:
+                status, error = None, type(exc).__name__
+            else:
+                status, error = response.status_code, None
+                if status < 400:
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        error = "invalid JSON"
+                    else:
+                        if isinstance(body, dict):
+                            return body
+                        error = "not a JSON object"
+                    break
+                if status not in RETRY_STATUSES:
+                    break
+                retry_after = response.headers.get("Retry-After")
+                if retry_after and retry_after.isdigit():
+                    wait = min(MAX_WAIT_SECONDS, max(wait, int(retry_after)))
+            if attempt < MAX_TRIES:
+                self.logger.warning("stackadapt %s: %s (try %s of %s), waiting %ss", path, status or error, attempt, MAX_TRIES, wait)
+                time.sleep(wait)
+        detail = request_failure(stream=self.name, path=path, status=status, params=params, error=error)
+        # One line, no traceback: the runner reads the last REQUEST FAILED line.
+        self.logger.error("REQUEST FAILED %s", json.dumps(detail, sort_keys=True, default=str))
+        kind = "refused the API key" if status in (401, 403) else f"answered {status or error}"
+        raise StackadaptRequestError(f"StackAdapt {kind} for {path} ({self.name})")
 
-    def get_url_params(
-        self,
-        context: Context | None,  # noqa: ARG002
-        next_page_token: t.Any | None,  # noqa: ANN401
-    ) -> dict[str, t.Any]:
-        """Return a dictionary of values to be used in URL parameterization.
+    def pages(self, path: str, items_total_key: str, params: dict[str, t.Any] | None = None, page_size: int = 100) -> t.Iterator[dict]:
+        """Every item of a paged list (/advertisers, /campaigns, /line_items)."""
+        page, seen = 1, 0
+        while True:
+            body = self.api_get(path, {**(params or {}), "page": page, "page_size": page_size})
+            data = body.get("data") or []
+            yield from data
+            seen += len(data)
+            total = body.get(items_total_key)
+            if not data or (isinstance(total, int) and seen >= total) or (total is None and len(data) < page_size):
+                return
+            page += 1
+            if page > 1000:
+                raise StackadaptRequestError(f"StackAdapt {path}: more than 1000 pages")
 
-        Args:
-            context: The stream context.
-            next_page_token: The next page index or value.
+    # ------------------------------------------------------------------ what to sync
 
-        Returns:
-            A dictionary of URL query parameters.
-        """
-        params: dict = {}
-        if next_page_token:
-            params["page"] = next_page_token
+    def advertiser_filter(self) -> set[int] | None:
+        """The advertisers to sync (config advertiser_ids, ids or a comma list), or None: all."""
+        raw = self.config.get("advertiser_ids")
+        if raw in (None, "", []):
+            return None
+        values = raw if isinstance(raw, list) else str(raw).split(",")
+        ids = {int(str(v).strip()) for v in values if str(v).strip()}
+        return ids or None
+
+    def campaigns(self) -> list[dict]:
+        """The campaigns the key reaches (StackAdapt lists the live ones), of the chosen
+        advertisers; fetched once per run and shared by every stream."""
+        cache = getattr(self._tap, "_stackadapt_campaigns", None)
+        if cache is None:
+            wanted = self.advertiser_filter()
+            cache = [
+                c
+                for c in self.pages("/campaigns", "total_campaigns", page_size=30)
+                if c.get("id") and (wanted is None or c.get("advertiser_id") in wanted)
+            ]
+            self._tap._stackadapt_campaigns = cache  # noqa: SLF001 - the tap's per-run cache
+            self.logger.info("stackadapt: %s campaigns to sync", len(cache))
+        return cache
+
+    def window(self, context: Context | None) -> tuple[date, date]:
+        """The days this run reads: from the bookmark less lookback_days (or start_date, the
+        first time) to end_date (default today, UTC). Never before start_date."""
+        today = datetime.now(timezone.utc).date()
+        end = parse_day(self.config.get("end_date")) or today
+        lookback = int(self.config.get("lookback_days") if self.config.get("lookback_days") is not None else DEFAULT_LOOKBACK_DAYS)
+        start_cfg = parse_day(self.config.get("start_date")) or (end - timedelta(days=lookback))
+        start = start_cfg
         if self.replication_key:
-            params["sort"] = "asc"
-            params["order_by"] = self.replication_key
-        return params
+            bookmark = parse_day(self.get_starting_replication_key_value(context))
+            if bookmark:
+                start = max(start_cfg, bookmark - timedelta(days=lookback))
+        return min(start, end), end
 
-    def prepare_request_payload(
-        self,
-        context: Context | None,  # noqa: ARG002
-        next_page_token: t.Any | None,  # noqa: ARG002, ANN401
-    ) -> dict | None:
-        """Prepare the data payload for the REST API request.
+    def chunks(self, start: date, end: date, chunk_days: int) -> t.Iterator[tuple[date, date]]:
+        """[start, end] in windows of chunk_days days (0: one window)."""
+        if chunk_days <= 0:
+            yield start, end
+            return
+        current = start
+        while current <= end:
+            last = min(current + timedelta(days=chunk_days - 1), end)
+            yield current, last
+            current = last + timedelta(days=1)
 
-        By default, no payload will be sent (return None).
-
-        Args:
-            context: The stream context.
-            next_page_token: The next page index or value.
-
-        Returns:
-            A dictionary with the JSON body for a POST requests.
-        """
-        # TODO: Delete this method if no payload is required. (Most REST APIs.)
-        return None
-
-    def parse_response(self, response: requests.Response) -> t.Iterable[dict]:
-        """Parse the response and return an iterator of result records.
-
-        Args:
-            response: The HTTP ``requests.Response`` object.
-
-        Yields:
-            Each record from the source.
-        """
-        # TODO: Parse response body and return a set of records.
-        yield from extract_jsonpath(
-            self.records_jsonpath,
-            input=response.json(parse_float=decimal.Decimal),
-        )
-
-    def post_process(
-        self,
-        row: dict,
-        context: Context | None = None,  # noqa: ARG002
-    ) -> dict | None:
-        """As needed, append or transform raw data to match expected structure.
-
-        Note: As of SDK v0.47.0, this method is automatically executed for all stream types.
-        You should not need to call this method directly in custom `get_records` implementations.
-
-        Args:
-            row: An individual record from the stream.
-            context: The stream context.
-
-        Returns:
-            The updated record dictionary, or ``None`` to skip the record.
-        """
-        # TODO: Delete this method if not needed.
-        return row
+    def get_records(self, context: Context | None) -> t.Iterable[dict[str, t.Any]]:  # pragma: no cover - each stream has its own
+        raise NotImplementedError

@@ -5,7 +5,6 @@ from __future__ import annotations
 from singer_sdk import Tap
 from singer_sdk import typing as th  # JSON schema typing helpers
 
-# TODO: Import your custom stream types here:
 from tap_stackadapt import streams
 
 
@@ -14,7 +13,6 @@ class TapStackadapt(Tap):
 
     name = "tap-stackadapt"
 
-    # TODO: Update this section with the actual config values you expect:
     config_jsonschema = th.PropertiesList(
         th.Property(
             "api_key",
@@ -30,11 +28,21 @@ class TapStackadapt(Tap):
             description="The earliest record date to sync",
         ),
         th.Property(
+            "end_date",
+            th.DateTimeType(nullable=True),
+            description="The last day to sync (default: today, UTC). A history pull of one window stops there.",
+        ),
+        th.Property(
+            "advertiser_ids",
+            th.StringType(nullable=True),
+            description="Only these advertisers (a comma list of ids). Empty: every advertiser the key reaches.",
+        ),
+        th.Property(
             "api_url",
             th.StringType(nullable=False),
             title="API URL",
-            default="https://api.stackadapt.com",
-            description="The url for the StackAdapt API service",
+            default="https://api.stackadapt.com/service/v2",
+            description="The StackAdapt REST API v2 root",
         ),
         th.Property(
             "chunk_days",
@@ -48,7 +56,10 @@ class TapStackadapt(Tap):
             th.IntegerType(nullable=False),
             title="Lookback Days",
             default=30,
-            description="Number of days to look back from current date if no start_date is provided",
+            description=(
+                "Days read again before each daily report's bookmark (StackAdapt restates conversions);"
+                " with no start_date and no bookmark, the days read back from end_date"
+            ),
         ),
         th.Property(
             "user_agent",
