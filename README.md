@@ -36,6 +36,11 @@ tags, which this branch leaves alone. On top of v1.2.0:
   `start_date`) to `end_date` (default today, UTC).
 - `advertiser_ids` (a comma list) keeps only those advertisers; every report row carries its
   `advertiser_id`.
+- Daily delivery and device reports also read every campaign of the advertisers' line items
+  (`/line_items` `all_campaign_ids`): `/campaigns` lists only live campaigns, but `/delivery` still
+  answers for ended ones, so their history and last days load too. One the key can't read is
+  skipped after a `CAMPAIGN SKIPPED` line. `extra_campaigns` (`campaign_id:advertiser_id,...`) adds
+  ended campaigns no listing names any more.
 - The campaign list is read once per run. `conversion_tracker_stats` asks once per tracker and
   writes the rows for each advertiser whose campaigns carry the tracker (key: advertiser_id,
   conversion_tracker_id, date).

@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 from singer_sdk import typing as th  # JSON Schema typing helpers
 
 from tap_stackadapt import RUN_ID
-from tap_stackadapt.client import StackadaptStream
+from tap_stackadapt.client import StackadaptRequestError, StackadaptStream
 
 if t.TYPE_CHECKING:
     from singer_sdk.helpers.types import Context
@@ -180,6 +180,25 @@ class _DailyStatsStream(StackadaptStream):
     replication_key = "date"
     is_sorted = False
 
+    def ended_campaign_get(self, campaign: dict, params: dict[str, t.Any]) -> dict[str, t.Any] | None:
+        """The campaign's report; None for an ended campaign (no name: from a line item) the key
+        can't read, after one CAMPAIGN SKIPPED line. A live campaign's refusal fails the run."""
+        if campaign.get("name") is not None:
+            return self.api_get(self.path, params)
+        try:
+            return self.api_get(self.path, params, refused_ok=True)
+        except StackadaptRequestError as exc:
+            if exc.status not in (400, 404):
+                raise
+            skipped = self._tap.__dict__.setdefault("_stackadapt_skipped", set())
+            if campaign["id"] not in skipped:
+                skipped.add(campaign["id"])
+                self.logger.warning(
+                    "CAMPAIGN SKIPPED stream=%s campaign=%s advertiser=%s status=%s: an ended campaign of a line item the key can't read",
+                    self.name, campaign["id"], campaign.get("advertiser_id"), exc.status,
+                )
+            return None
+
     def in_window(self, row: dict, start: date, end: date) -> bool:
         day = _day(row.get("date"))
         return day is not None and start <= day <= end
@@ -227,7 +246,7 @@ class CampaignDeviceStatsStream(_DailyStatsStream):
         day = start
         while day <= end:
             text = day.isoformat()
-            for campaign in self.campaigns():
+            for campaign in self.report_campaigns():
                 params = {
                     "resource_type": "campaign",
                     "type": "devices",
@@ -236,12 +255,15 @@ class CampaignDeviceStatsStream(_DailyStatsStream):
                     "start_date": text,
                     "end_date": text,
                 }
-                for row in self.follow(params, self.api_get(self.path, params)):
+                body = self.ended_campaign_get(campaign, params)
+                if body is None:
+                    continue
+                for row in self.follow(params, body):
                     # /insights returns no date: the day asked for is the row's day.
                     yield {
                         **row,
                         "campaign_id": campaign["id"],
-                        "campaign": campaign.get("name", ""),
+                        "campaign": campaign.get("name") or row.get("campaign") or "",
                         "advertiser_id": campaign.get("advertiser_id"),
                         "date": text,
                         "run_id": RUN_ID,
@@ -268,7 +290,7 @@ class CampaignDeliveryStatsStream(_DailyStatsStream):
     def get_records(self, context: Context | None) -> t.Iterable[dict[str, t.Any]]:
         start, end = self.window(context)
         for first, last in self.chunks(start, end, int(self.config.get("chunk_days") or 0)):
-            for campaign in self.campaigns():
+            for campaign in self.report_campaigns():
                 params = {
                     "resource_type": "campaign",
                     "type": "daily",
@@ -277,15 +299,18 @@ class CampaignDeliveryStatsStream(_DailyStatsStream):
                     "start_date": first.isoformat(),
                     "end_date": last.isoformat(),
                 }
+                body = self.ended_campaign_get(campaign, params)
+                if body is None:
+                    continue
                 seen: set[str] = set()
-                for row in self.follow(params, self.api_get(self.path, params)):
+                for row in self.follow(params, body):
                     if not self.in_window(row, first, last) or row["date"] in seen:
                         continue
                     seen.add(row["date"])
                     yield {
                         **row,
                         "campaign_id": campaign["id"],
-                        "campaign": campaign.get("name", ""),
+                        "campaign": campaign.get("name") or row.get("campaign") or "",
                         "advertiser_id": campaign.get("advertiser_id"),
                         "run_id": RUN_ID,
                     }
@@ -339,7 +364,7 @@ class CampaignConversionTrackerDeliveryStatsStream(_DailyStatsStream):
                         yield {
                             **row,
                             "campaign_id": campaign["id"],
-                            "campaign": campaign.get("name", ""),
+                            "campaign": campaign.get("name") or row.get("campaign") or "",
                             "conversion_tracker_id": tracker["id"],
                             "conversion_tracker_name": tracker.get("name", ""),
                             "conversion_tracker_description": tracker.get("description", ""),

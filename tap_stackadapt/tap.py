@@ -38,6 +38,14 @@ class TapStackadapt(Tap):
             description="Only these advertisers (a comma list of ids). Empty: every advertiser the key reaches.",
         ),
         th.Property(
+            "extra_campaigns",
+            th.StringType(nullable=True),
+            description=(
+                "Ended campaigns whose reports to read too, as campaign_id:advertiser_id,...: campaigns no"
+                " StackAdapt listing names any more (their line item is gone)"
+            ),
+        ),
+        th.Property(
             "api_url",
             th.StringType(nullable=False),
             title="API URL",
